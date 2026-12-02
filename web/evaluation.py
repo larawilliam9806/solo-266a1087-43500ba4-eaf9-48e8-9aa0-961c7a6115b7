@@ -56,6 +56,9 @@ class HistogramSnapshot:
     upper_bounds: tuple[float, ...]          # 有限桶边界，升序，不含 +Inf
     cumulative: tuple[int, ...]               # 长度 = len(bounds)+1，末位为 +Inf
     sample_count: int
+    # 产出该快照的实例进程代次（样例实例每次重启 +1，经响应头带出）。
+    # None 表示来源未提供代次（如纯单测构造），回退到计数/桶布局检测。
+    process_generation: Optional[int] = None
 
     def to_dict(self) -> dict:
         return {
@@ -63,6 +66,7 @@ class HistogramSnapshot:
             "upper_bounds": list(self.upper_bounds),
             "cumulative": list(self.cumulative),
             "sample_count": self.sample_count,
+            "process_generation": self.process_generation,
         }
 
 
@@ -75,6 +79,12 @@ class InstanceState:
     snapshot: Optional[HistogramSnapshot] = None
     error: Optional[str] = None
     restarted: bool = False
+    # 本快照所属进程代次（来自 /metrics 的 X-Instance-Generation）
+    generation: Optional[int] = None
+    # True = 重启确认后才送达的旧进程快照：本轮证据不足且不推进基线
+    stale_snapshot: bool = False
+    # 重启/跨窗/迟到的具体原因（可直接展示）
+    restart_reason: Optional[str] = None
     baseline_round_id: Optional[int] = None   # 用于相减的上一成功快照所属轮次
     # 上一轮成功快照本体；判定时逐桶相减必需，因此随轮次一起保存，
     # 使历史轮次换门槛试算无需回源。不参与 to_dict 输出，避免重复嵌套。
@@ -85,6 +95,9 @@ class InstanceState:
             "instance_id": self.instance_id,
             "ok": self.ok,
             "restarted": self.restarted,
+            "stale_snapshot": self.stale_snapshot,
+            "restart_reason": self.restart_reason,
+            "generation": self.generation,
             "error": self.error,
             "baseline_round_id": self.baseline_round_id,
             "snapshot": self.snapshot.to_dict() if self.snapshot else None,
@@ -240,7 +253,8 @@ def evaluate(
             )
         if st.restarted:
             return _inconclusive(
-                f"实例 {st.instance_id} 发生重启（计数器回退或分桶变化），新旧数据不可比",
+                st.restart_reason
+                or f"实例 {st.instance_id} 发生重启（计数器回退或分桶变化），新旧数据不可比",
                 threshold_seconds,
                 target_ratio,
             )

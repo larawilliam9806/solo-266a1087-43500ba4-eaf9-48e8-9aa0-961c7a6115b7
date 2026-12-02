@@ -11,9 +11,13 @@ GET  /api/rounds          轮次列表
 GET  /api/rounds/{id}     单轮详情（含快照，用于复算）
 POST /api/evaluate        对已存储轮次换门槛/目标试算（不回源）
 POST /api/sample-request  向实例发送样例请求
-POST /api/control/restart 模拟实例重启（计数器清零，可换分桶）
-POST /api/control/timeout 模拟下一次抓取超时/失败
+POST /api/control/restart 模拟实例重启（计数器清零/代次+1，可换分桶）
+POST /api/control/timeout 模拟下一次抓取超时/慢速送达/500
 GET  /api/instances       实例清单与当前模拟状态
+
+``create_app`` 工厂让端到端自测可以注入指向临时实例的独立
+ScrapeStore；模块级 ``app`` 仍按环境变量构建，供 Docker Compose
+与 uvicorn 直接使用。
 """
 
 from __future__ import annotations
@@ -109,19 +113,6 @@ class Sampler:
             await asyncio.sleep(self._interval)
 
 
-store = ScrapeStore(_build_instances(), timeout_seconds=SCRAPE_TIMEOUT)
-sampler = Sampler(store)
-
-
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    yield
-    await sampler.stop()
-
-
-app = FastAPI(title="滚动发布放量核验", lifespan=lifespan)
-
-
 # ---------------- 请求模型 ----------------
 class StartBody(BaseModel):
     interval_seconds: float = Field(default=DEFAULT_INTERVAL, gt=0, le=3600)
@@ -143,175 +134,195 @@ class RestartBody(BaseModel):
     instance_id: str
     bucket_layout: Optional[str] = Field(
         default=None, pattern="^(v1|v2)$"
-    )  # 不传则保持原布局
+    )  # 不传则保持原布局（同布局重启）
 
 
 class TimeoutBody(BaseModel):
     instance_id: str
-    mode: str = Field(default="timeout", pattern="^(timeout|error500)$")
+    mode: str = Field(default="timeout", pattern="^(timeout|error500|slow)$")
     count: int = Field(default=1, ge=1, le=10)
+    delay_ms: Optional[float] = Field(default=None, ge=0, le=10000)
 
 
-# ---------------- 取样/抓取 ----------------
-@app.post("/api/sampler/start")
-async def start_sampler(body: StartBody):
-    sampler.start(body.interval_seconds)
-    return sampler.status()
+def create_app(
+    store: ScrapeStore, sampler: Optional[Sampler] = None
+) -> FastAPI:
+    """构建核验页应用；路由闭包绑定传入的 store（测试可注入独立实例）。"""
+    sampler = sampler or Sampler(store)
 
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        yield
+        await sampler.stop()
 
-@app.post("/api/sampler/stop")
-async def stop_sampler():
-    await sampler.stop()
-    return sampler.status()
+    app = FastAPI(title="滚动发布放量核验", lifespan=lifespan)
 
+    def _find_instance(instance_id: str) -> InstanceConfig:
+        for cfg in store.instances:
+            if cfg.instance_id == instance_id:
+                return cfg
+        raise HTTPException(404, f"未知实例 {instance_id}")
 
-@app.get("/api/sampler")
-def sampler_status():
-    return sampler.status()
+    # ---------------- 取样/抓取 ----------------
+    @app.post("/api/sampler/start")
+    async def start_sampler(body: StartBody):
+        sampler.start(body.interval_seconds)
+        return sampler.status()
 
+    @app.post("/api/sampler/stop")
+    async def stop_sampler():
+        await sampler.stop()
+        return sampler.status()
 
-@app.post("/api/scrape")
-async def manual_scrape():
-    record = await store.perform_scrape()
-    return record.to_dict()
+    @app.get("/api/sampler")
+    def sampler_status():
+        return sampler.status()
 
+    @app.post("/api/scrape")
+    async def manual_scrape():
+        record = await store.perform_scrape()
+        return record.to_dict()
 
-@app.get("/api/rounds")
-def list_rounds():
-    return {
-        "rounds": [r.to_dict() for r in reversed(store.rounds)],
-        "last_valid_round_id": store.last_valid_round_id(),
-    }
+    @app.get("/api/rounds")
+    def list_rounds():
+        return {
+            "rounds": [r.to_dict() for r in reversed(store.rounds)],
+            "last_valid_round_id": store.last_valid_round_id(),
+        }
 
+    @app.get("/api/rounds/{round_id}")
+    def get_round(round_id: int):
+        record = store.get_round(round_id)
+        if record is None:
+            raise HTTPException(404, "轮次不存在")
+        return record.to_dict()
 
-@app.get("/api/rounds/{round_id}")
-def get_round(round_id: int):
-    record = store.get_round(round_id)
-    if record is None:
-        raise HTTPException(404, "轮次不存在")
-    return record.to_dict()
+    # ---------------- 判定（纯本地复算，不回源） ----------------
+    @app.post("/api/evaluate")
+    def evaluate_round(body: EvaluateBody):
+        round_id = (
+            body.round_id
+            if body.round_id is not None
+            else store.last_valid_round_id()
+        )
+        if round_id is None:
+            raise HTTPException(409, "尚无采齐的轮次可供试算")
+        record = store.get_round(round_id)
+        if record is None:
+            raise HTTPException(404, "轮次不存在")
+        verdict = evaluate(
+            record,
+            threshold_seconds=body.threshold_ms / 1000.0,
+            target_ratio=body.target_percent / 100.0,
+        )
+        payload = verdict.to_dict()
+        payload["round_id"] = round_id
+        return payload
 
+    # ---------------- 样例请求 ----------------
+    @app.post("/api/sample-request")
+    async def send_sample(body: SampleRequestBody):
+        targets = (
+            [_find_instance(body.instance_id)]
+            if body.instance_id
+            else store.instances
+        )
+        results = []
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            for cfg in targets:
+                ok = fail = 0
+                for _ in range(body.count):
+                    try:
+                        resp = await client.post(
+                            f"{cfg.base_url.rstrip('/')}/work",
+                            params={"delay_ms": body.latency_ms}
+                            if body.latency_ms is not None
+                            else None,
+                        )
+                        if resp.status_code < 400:
+                            ok += 1
+                        else:
+                            fail += 1
+                    except httpx.HTTPError:
+                        fail += 1
+                results.append(
+                    {"instance_id": cfg.instance_id, "ok": ok, "failed": fail}
+                )
+        return {"results": results}
 
-# ---------------- 判定（纯本地复算，不回源） ----------------
-@app.post("/api/evaluate")
-def evaluate_round(body: EvaluateBody):
-    round_id = (
-        body.round_id
-        if body.round_id is not None
-        else store.last_valid_round_id()
-    )
-    if round_id is None:
-        raise HTTPException(409, "尚无采齐的轮次可供试算")
-    record = store.get_round(round_id)
-    if record is None:
-        raise HTTPException(404, "轮次不存在")
-    verdict = evaluate(
-        record,
-        threshold_seconds=body.threshold_ms / 1000.0,
-        target_ratio=body.target_percent / 100.0,
-    )
-    payload = verdict.to_dict()
-    payload["round_id"] = round_id
-    return payload
+    # ---------------- 故障/重启模拟 ----------------
+    @app.post("/api/control/restart")
+    async def simulate_restart(body: RestartBody):
+        cfg = _find_instance(body.instance_id)
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            resp = await client.post(
+                f"{cfg.base_url.rstrip('/')}/control/restart",
+                params={"layout": body.bucket_layout}
+                if body.bucket_layout
+                else None,
+            )
+            if resp.status_code >= 400:
+                raise HTTPException(502, f"实例返回 {resp.status_code}: {resp.text}")
+            data = resp.json()
+        # 关键：把「重启已确认」及其新进程代次登记给抓取存储，
+        # 供进行中/后续轮次识别跨窗与迟到旧快照。
+        store.note_restart(body.instance_id, data.get("generation"))
+        data["noted_generation"] = store.baseline_generation(body.instance_id)
+        return data
 
+    @app.post("/api/control/timeout")
+    async def simulate_timeout(body: TimeoutBody):
+        cfg = _find_instance(body.instance_id)
+        params = {"mode": body.mode, "count": body.count}
+        if body.delay_ms is not None:
+            params["delay_ms"] = body.delay_ms
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            resp = await client.post(
+                f"{cfg.base_url.rstrip('/')}/control/fault",
+                params=params,
+            )
+            if resp.status_code >= 400:
+                raise HTTPException(502, f"实例返回 {resp.status_code}: {resp.text}")
+            return resp.json()
 
-# ---------------- 样例请求 ----------------
-def _find_instance(instance_id: str) -> InstanceConfig:
-    for cfg in store.instances:
-        if cfg.instance_id == instance_id:
-            return cfg
-    raise HTTPException(404, f"未知实例 {instance_id}")
-
-
-@app.post("/api/sample-request")
-async def send_sample(body: SampleRequestBody):
-    targets = (
-        [_find_instance(body.instance_id)]
-        if body.instance_id
-        else store.instances
-    )
-    results = []
-    async with httpx.AsyncClient(timeout=30.0) as client:
-        for cfg in targets:
-            ok = fail = 0
-            for _ in range(body.count):
+    @app.get("/api/instances")
+    async def list_instances():
+        out = []
+        async with httpx.AsyncClient(timeout=3.0) as client:
+            for cfg in store.instances:
+                item = {
+                    "instance_id": cfg.instance_id,
+                    "base_url": cfg.base_url,
+                    "reachable": False,
+                    "fault": None,
+                    "layout": None,
+                    "count": None,
+                    "generation": None,
+                }
                 try:
-                    resp = await client.post(
-                        f"{cfg.base_url.rstrip('/')}/work",
-                        params={"delay_ms": body.latency_ms}
-                        if body.latency_ms is not None
-                        else None,
+                    resp = await client.get(
+                        f"{cfg.base_url.rstrip('/')}/control/state"
                     )
                     if resp.status_code < 400:
-                        ok += 1
-                    else:
-                        fail += 1
+                        item.update(resp.json())
+                        item["reachable"] = True
                 except httpx.HTTPError:
-                    fail += 1
-            results.append(
-                {"instance_id": cfg.instance_id, "ok": ok, "failed": fail}
-            )
-    return {"results": results}
+                    pass
+                out.append(item)
+        return {"instances": out}
+
+    # ---------------- 静态页 ----------------
+    static_dir = os.path.join(os.path.dirname(__file__), "static")
+    app.mount("/static", StaticFiles(directory=static_dir), name="static")
+
+    @app.get("/")
+    def index():
+        return FileResponse(os.path.join(static_dir, "index.html"))
+
+    return app
 
 
-# ---------------- 故障/重启模拟 ----------------
-@app.post("/api/control/restart")
-async def simulate_restart(body: RestartBody):
-    cfg = _find_instance(body.instance_id)
-    async with httpx.AsyncClient(timeout=5.0) as client:
-        resp = await client.post(
-            f"{cfg.base_url.rstrip('/')}/control/restart",
-            params={"layout": body.bucket_layout}
-            if body.bucket_layout
-            else None,
-        )
-        if resp.status_code >= 400:
-            raise HTTPException(502, f"实例返回 {resp.status_code}: {resp.text}")
-        return resp.json()
-
-
-@app.post("/api/control/timeout")
-async def simulate_timeout(body: TimeoutBody):
-    cfg = _find_instance(body.instance_id)
-    async with httpx.AsyncClient(timeout=5.0) as client:
-        resp = await client.post(
-            f"{cfg.base_url.rstrip('/')}/control/fault",
-            params={"mode": body.mode, "count": body.count},
-        )
-        if resp.status_code >= 400:
-            raise HTTPException(502, f"实例返回 {resp.status_code}: {resp.text}")
-        return resp.json()
-
-
-@app.get("/api/instances")
-async def list_instances():
-    out = []
-    async with httpx.AsyncClient(timeout=3.0) as client:
-        for cfg in store.instances:
-            item = {
-                "instance_id": cfg.instance_id,
-                "base_url": cfg.base_url,
-                "reachable": False,
-                "fault": None,
-                "layout": None,
-                "count": None,
-            }
-            try:
-                resp = await client.get(f"{cfg.base_url.rstrip('/')}/control/state")
-                if resp.status_code < 400:
-                    item.update(resp.json())
-                    item["reachable"] = True
-            except httpx.HTTPError:
-                pass
-            out.append(item)
-    return {"instances": out}
-
-
-# ---------------- 静态页 ----------------
-STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
-app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
-
-
-@app.get("/")
-def index():
-    return FileResponse(os.path.join(STATIC_DIR, "index.html"))
+# 生产/Compose 入口：按 INSTANCES 环境变量构建单例存储与应用
+store = ScrapeStore(_build_instances(), timeout_seconds=SCRAPE_TIMEOUT)
+sampler = Sampler(store)
+app = create_app(store, sampler)

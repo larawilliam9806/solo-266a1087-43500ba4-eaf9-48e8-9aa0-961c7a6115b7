@@ -83,13 +83,20 @@ async function refreshInstances() {
       const reach = i.reachable
         ? '<span class="pill ok">可达</span>'
         : '<span class="pill bad">不可达</span>';
-      const fault =
-        i.reachable && (i.pending_timeouts || i.pending_errors)
-          ? `<span class="pill warn">待发故障: 超时×${i.pending_timeouts} 500×${i.pending_errors}</span>`
-          : "";
+      const faultBits = [];
+      if (i.reachable && (i.pending_timeouts || i.pending_errors || i.pending_slow)) {
+        faultBits.push(
+          `待发故障: 超时×${i.pending_timeouts || 0} 慢速×${i.pending_slow || 0} 500×${i.pending_errors || 0}`
+        );
+      }
+      if (i.metrics_in_flight) faultBits.push(`抓取在途×${i.metrics_in_flight}`);
+      const fault = faultBits.length
+        ? `<span class="pill warn">${faultBits.join("　")}</span>`
+        : "";
       const layout = i.layout ? `布局 ${i.layout}` : "—";
+      const gen = i.generation ? `进程代次 ${i.generation}` : "代次 —";
       return `<div class="instance-line"><strong>${i.instance_id}</strong> ${reach}
-        <span class="muted">${i.base_url} · ${layout} · 重启 ${i.restarts ?? "—"} 次</span> ${fault}</div>`;
+        <span class="muted">${i.base_url} · ${layout} · ${gen} · 重启 ${i.restarts ?? "—"} 次</span> ${fault}</div>`;
     })
     .join("");
 }
@@ -101,6 +108,11 @@ async function control(path, body) {
     alert("操作失败: " + e.message);
   }
   await refreshInstances();
+  try {
+    await refreshRounds();
+  } catch (e) {
+    console.error(e);
+  }
 }
 
 $("btn-restart-v1").onclick = () =>
@@ -113,11 +125,24 @@ $("btn-restart-v2").onclick = () =>
     instance_id: $("fault-instance").value,
     bucket_layout: "v2",
   });
+// 不传 bucket_layout：样例实例沿用当前分桶布局重启（本次修复的核心场景）
+$("btn-restart-same").onclick = () =>
+  control("/api/control/restart", {
+    instance_id: $("fault-instance").value,
+    bucket_layout: null,
+  });
 $("btn-fault-timeout").onclick = () =>
   control("/api/control/timeout", {
     instance_id: $("fault-instance").value,
     mode: "timeout",
     count: 1,
+  });
+$("btn-fault-slow").onclick = () =>
+  control("/api/control/timeout", {
+    instance_id: $("fault-instance").value,
+    mode: "slow",
+    count: 1,
+    delay_ms: 1500,
   });
 $("btn-fault-500").onclick = () =>
   control("/api/control/timeout", {
@@ -140,8 +165,11 @@ async function refreshRounds() {
         const detail = r.instances
           .map((i) => {
             if (!i.ok) return `${i.instance_id}:抓取失败`;
-            if (i.restarted) return `${i.instance_id}:重启/换桶`;
-            return `${i.instance_id}:OK(count=${i.snapshot.sample_count})`;
+            if (i.stale_snapshot)
+              return `${i.instance_id}:旧快照迟到已丢弃(gen=${i.generation})`;
+            if (i.restarted)
+              return `${i.instance_id}:重启跨窗/基线重建(gen=${i.generation ?? "?"})`;
+            return `${i.instance_id}:OK(gen=${i.generation ?? "?"},count=${i.snapshot.sample_count})`;
           })
           .join("　");
         return `<tr><td>${r.round_id}</td><td>${fmtTime(r.finished_at)}</td>
